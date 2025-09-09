@@ -13,21 +13,63 @@ from app.core.history import log_history
 from app.ingestion.livestatus import LivestatusClient, build_services_query, build_hosts_query
 
 
+def _parse_list(val: str | None) -> List[str]:
+    if not val:
+        return []
+    return [x.strip() for x in val.split(",") if x.strip()]
+
 def load_sites_from_env() -> List[Dict[str, Any]]:
+    """
+    Dynamically load all sites listed in CKMK_SITE_IDS.
+    Supports optional global and per-site blacklist config:
+      CKMK_BLACKLIST_CONTAINS, CKMK_BLACKLIST_HOSTS
+      CKMK_<SITE>_BLACKLIST_CONTAINS, CKMK_<SITE>_BLACKLIST_HOSTS
+    """
+    # Global defaults
+    g_contains = [s.lower() for s in _parse_list(os.getenv("CKMK_BLACKLIST_CONTAINS"))]
+    g_hosts    = [s.lower() for s in _parse_list(os.getenv("CKMK_BLACKLIST_HOSTS"))]
+
     raw = os.getenv("CKMK_SITE_IDS", "")
     site_ids = [s.strip() for s in raw.split(",") if s.strip()]
     sites: List[Dict[str, Any]] = []
+
     for sid in site_ids:
         prefix = f"CKMK_{sid}_"
         host = os.getenv(prefix + "LIVESTATUS_HOST")
         port = int(os.getenv(prefix + "LIVESTATUS_PORT", "6557"))
         name = os.getenv(prefix + "NAME", sid)
-        url = os.getenv(prefix + "URL")
+        url  = os.getenv(prefix + "URL")
+
         if not host:
             print(f"[warn] Site {sid} skipped (missing {prefix}LIVESTATUS_HOST)")
             continue
-        sites.append({"id": sid, "name": name, "host": host, "port": port, "url": url})
+
+        # Per-site blacklist (merged with globals)
+        bl_contains = g_contains + [s.lower() for s in _parse_list(os.getenv(prefix + "BLACKLIST_CONTAINS"))]
+        bl_hosts    = g_hosts    + [s.lower() for s in _parse_list(os.getenv(prefix + "BLACKLIST_HOSTS"))]
+
+        sites.append({
+            "id": sid,
+            "name": name,
+            "host": host,
+            "port": port,
+            "url": url,
+            "bl_contains": bl_contains,   # list[str] lowercased
+            "bl_hosts": bl_hosts,         # list[str] lowercased (exact match)
+        })
     return sites
+
+def _is_blacklisted(site_cfg: Dict[str, Any], hostname: str) -> bool:
+    h = (hostname or "").lower()
+    # exact hostnames
+    if h in site_cfg.get("bl_hosts", []):
+        return True
+    # substring keywords
+    for kw in site_cfg.get("bl_contains", []):
+        if kw and kw in h:
+            return True
+    # not blacklisted
+    return False
 
 
 async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
@@ -49,6 +91,13 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
             host_name, svc, state, last_chg, ack, dt, out = (
                 s[0], s[1], int(s[2]), s[3], s[4], s[5], s[6] if len(s) > 6 else None
             )
+
+            # Blacklist check by hostname
+            if _is_blacklisted(site_cfg, host_name):
+                # Optional: log once per cycle (comment out to keep logs quiet)
+                # print(f"[skip] {site_cfg['name']} host '{host_name}' matched blacklist; skipping service '{svc}'")
+                continue
+
             alert, created, state_changed = await upsert_service_alert(
                 session,
                 site=site,
@@ -72,6 +121,12 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
             host_name, state, last_chg, ack, dt, out = (
                 h[0], int(h[1]), h[2], h[3], h[4], h[5] if len(h) > 5 else None
             )
+
+            # Blacklist check by hostname
+            if _is_blacklisted(site_cfg, host_name):
+                # print(f"[skip] {site_cfg['name']} host '{host_name}' matched blacklist; skipping host alert")
+                continue
+
             alert, created, state_changed = await upsert_host_alert(
                 session,
                 site=site,
