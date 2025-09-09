@@ -1,0 +1,65 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.eggs/
+.Python
+env/
+venv/
+ENV/
+.venv/
+
+# VSCode / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & temp
+*.log
+*.pid
+*.out
+*.tmp
+*.bak
+
+# Byte-compiled / cache
+.cache/
+.pytest_cache/
+.mypy_cache/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Docker
+*.tar
+*.bak
+*.old
+docker-compose.override.yml
+
+# Local config / secrets
+.env
+.env.*
+secrets.json
+
+# Databases
+dbdata/
+*.db
+*.sqlite3
+
+# Redis dump
+dump.rdb
+appendonly.aof
+
+# Coverage / test reports
+htmlcov/
+.coverage
+coverage.xml
+*.lcov
+
+# Node/npm (if later frontend added)
+node_modules/
+npm-debug.log
+yarn-error.log
