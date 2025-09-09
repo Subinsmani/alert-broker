@@ -3,12 +3,15 @@ import os
 import asyncio
 from typing import List, Dict, Any, Set
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update
+from sqlalchemy import select
+from datetime import datetime
+
 from app.core.db import SessionLocal
 from app.core.models import Site, Alert
 from app.core.upsert import ensure_site, upsert_service_alert, upsert_host_alert, dedup_key
+from app.core.history import log_history
 from app.ingestion.livestatus import LivestatusClient, build_services_query, build_hosts_query
-from datetime import datetime
+
 
 def load_sites_from_env() -> List[Dict[str, Any]]:
     raw = os.getenv("CKMK_SITE_IDS", "")
@@ -19,12 +22,13 @@ def load_sites_from_env() -> List[Dict[str, Any]]:
         host = os.getenv(prefix + "LIVESTATUS_HOST")
         port = int(os.getenv(prefix + "LIVESTATUS_PORT", "6557"))
         name = os.getenv(prefix + "NAME", sid)
-        url  = os.getenv(prefix + "URL")
+        url = os.getenv(prefix + "URL")
         if not host:
             print(f"[warn] Site {sid} skipped (missing {prefix}LIVESTATUS_HOST)")
             continue
         sites.append({"id": sid, "name": name, "host": host, "port": port, "url": url})
     return sites
+
 
 async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
     site = await ensure_site(
@@ -39,11 +43,13 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
     now = datetime.utcnow()
 
     try:
-        # Non-OK services
+        # --- Non-OK services ---
         services = await client.query(build_services_query())
         for s in services:
-            host_name, svc, state, last_chg, ack, dt, out = s[0], s[1], int(s[2]), s[3], s[4], s[5], s[6] if len(s) > 6 else None
-            await upsert_service_alert(
+            host_name, svc, state, last_chg, ack, dt, out = (
+                s[0], s[1], int(s[2]), s[3], s[4], s[5], s[6] if len(s) > 6 else None
+            )
+            alert, created, state_changed = await upsert_service_alert(
                 session,
                 site=site,
                 host_name=host_name,
@@ -55,12 +61,18 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
                 plugin_output=out,
             )
             seen.add(dedup_key(site.name, host_name, svc))
+            if created:
+                await log_history(session, site=site, alert=alert, event_type="RAISED")
+            elif state_changed:
+                await log_history(session, site=site, alert=alert, event_type="STATE_CHANGE")
 
-        # Non-OK hosts
+        # --- Non-OK hosts ---
         hosts = await client.query(build_hosts_query())
         for h in hosts:
-            host_name, state, last_chg, ack, dt, out = h[0], int(h[1]), h[2], h[3], h[4], h[5] if len(h) > 5 else None
-            await upsert_host_alert(
+            host_name, state, last_chg, ack, dt, out = (
+                h[0], int(h[1]), h[2], h[3], h[4], h[5] if len(h) > 5 else None
+            )
+            alert, created, state_changed = await upsert_host_alert(
                 session,
                 site=site,
                 host_name=host_name,
@@ -71,8 +83,12 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
                 plugin_output=out,
             )
             seen.add(dedup_key(site.name, host_name, None))
+            if created:
+                await log_history(session, site=site, alert=alert, event_type="RAISED")
+            elif state_changed:
+                await log_history(session, site=site, alert=alert, event_type="STATE_CHANGE")
 
-        # Mark previously bad alerts for this site as OK if not seen this cycle
+        # --- Recovery detection ---
         stmt = select(Alert).where(Alert.site_id == site.id, Alert.checkmk_state >= 1)
         res = await session.execute(stmt)
         stale = res.scalars().all()
@@ -81,11 +97,14 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
                 a.checkmk_state = 0
                 a.plugin_output = "Recovered (OK)"
                 a.last_seen = now
-                # do not change last_state_change here; it stays when it went bad
-                # (we can add recovered_at column later if desired)
+                await log_history(session, site=site, alert=a, event_type="RECOVERED")
 
     except Exception as e:
-        print(f"[error] Poll failed for site={site_cfg['name']} @ {site_cfg['host']}:{site_cfg['port']} -> {type(e).__name__}: {repr(e)}")
+        print(
+            f"[error] Poll failed for site={site_cfg['name']} "
+            f"@ {site_cfg['host']}:{site_cfg['port']} -> {type(e).__name__}: {repr(e)}"
+        )
+
 
 async def main() -> None:
     poll_interval = int(os.getenv("CKMK_POLL_INTERVAL_SEC", "20"))
@@ -106,6 +125,7 @@ async def main() -> None:
             print(f"[error] Poll cycle failed: {type(e).__name__}: {repr(e)}")
 
         await asyncio.sleep(poll_interval)
+
 
 if __name__ == "__main__":
     asyncio.run(main())

@@ -74,3 +74,25 @@ class Rule(Base):
     auto_assign_to: Mapped[str | None] = mapped_column(String(64), nullable=True)
     auto_close_on_recovery: Mapped[bool] = mapped_column(Boolean, default=True)
     reopen_on_regression: Mapped[bool] = mapped_column(Boolean, default=True)
+
+class AlertHistory(Base):
+    __tablename__ = "alerts_history"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+
+    # identity at the time of the event
+    site_id: Mapped[int] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), index=True)
+    site: Mapped["Site"] = relationship()  # lightweight link; no backref to avoid huge joins
+
+    host_name: Mapped[str] = mapped_column(String(128), index=True)
+    service_desc: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    dedup_key: Mapped[str] = mapped_column(String(512), index=True)
+
+    state: Mapped[int] = mapped_column(SmallInteger, index=True)  # 0..3
+    plugin_output: Mapped[str | None] = mapped_column(Text, nullable=True)
+    ack: Mapped[bool] = mapped_column(Boolean, default=False)
+    downtime: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    event_type: Mapped[str] = mapped_column(String(16), index=True)  # RAISED | STATE_CHANGE | RECOVERED
+    event_time: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, index=True)
+
+    ticket_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
