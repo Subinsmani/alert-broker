@@ -3,12 +3,28 @@ services:
     image: python:3.12-slim
     container_name: alert-broker-api
     working_dir: /srv
-    command: bash -lc "pip install -r requirements.txt && uvicorn app.api.main:app --host 0.0.0.0 --port 8080 --reload"
+    environment:
+      PYTHONPATH: /srv/src
+    command: bash -lc "pip install --upgrade pip && pip install -r src/requirements.txt && uvicorn app.api.main:app --host 0.0.0.0 --port 8080 --reload"
     volumes:
-      - ./src:/srv
+      - ./:/srv
     env_file: .env
     ports:
       - "8080:8080"
+    depends_on:
+      - db
+      - redis
+
+  poller:
+    image: python:3.12-slim
+    container_name: alert-broker-poller
+    working_dir: /srv
+    environment:
+      PYTHONPATH: /srv/src
+    command: bash -lc "pip install --upgrade pip && pip install -r src/requirements.txt && python -u -m app.ingestion.checkmk_poll"
+    volumes:
+      - ./:/srv
+    env_file: .env
     depends_on:
       - db
       - redis
