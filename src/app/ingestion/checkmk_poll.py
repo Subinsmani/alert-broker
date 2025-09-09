@@ -1,15 +1,14 @@
 from __future__ import annotations
 import os
 import asyncio
-from typing import List, Dict, Any
-
+from typing import List, Dict, Any, Set
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-
-from app.core.db import SessionLocal, engine
-from app.core.models import Site
-from app.core.upsert import ensure_site, upsert_service_alert, upsert_host_alert
+from sqlalchemy import select, update
+from app.core.db import SessionLocal
+from app.core.models import Site, Alert
+from app.core.upsert import ensure_site, upsert_service_alert, upsert_host_alert, dedup_key
 from app.ingestion.livestatus import LivestatusClient, build_services_query, build_hosts_query
+from datetime import datetime
 
 def load_sites_from_env() -> List[Dict[str, Any]]:
     raw = os.getenv("CKMK_SITE_IDS", "")
@@ -28,7 +27,6 @@ def load_sites_from_env() -> List[Dict[str, Any]]:
     return sites
 
 async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
-    # Ensure site row exists/updated
     site = await ensure_site(
         session,
         name=site_cfg["name"],
@@ -36,42 +34,58 @@ async def poll_site(session: AsyncSession, site_cfg: Dict[str, Any]) -> None:
         host=site_cfg["host"],
         port=site_cfg["port"],
     )
-
     client = LivestatusClient(site_cfg["host"], site_cfg["port"])
+    seen: Set[str] = set()
+    now = datetime.utcnow()
+
     try:
         # Non-OK services
         services = await client.query(build_services_query())
         for s in services:
-            # columns order in query: host_name, description, state, last_state_change, acknowledged, scheduled_downtime_depth, plugin_output
+            host_name, svc, state, last_chg, ack, dt, out = s[0], s[1], int(s[2]), s[3], s[4], s[5], s[6] if len(s) > 6 else None
             await upsert_service_alert(
                 session,
                 site=site,
-                host_name=s[0],
-                service_desc=s[1],
-                state=int(s[2]),
-                last_state_change_epoch=int(s[3]) if s[3] is not None else None,
-                acknowledged=int(s[4]) if s[4] is not None else 0,
-                downtime_depth=int(s[5]) if s[5] is not None else 0,
-                plugin_output=s[6] if len(s) > 6 else None,
+                host_name=host_name,
+                service_desc=svc,
+                state=state,
+                last_state_change_epoch=int(last_chg) if last_chg is not None else None,
+                acknowledged=int(ack) if ack is not None else 0,
+                downtime_depth=int(dt) if dt is not None else 0,
+                plugin_output=out,
             )
+            seen.add(dedup_key(site.name, host_name, svc))
 
         # Non-OK hosts
         hosts = await client.query(build_hosts_query())
         for h in hosts:
-            # columns order: host_name, state, last_state_change, acknowledged, scheduled_downtime_depth, plugin_output
+            host_name, state, last_chg, ack, dt, out = h[0], int(h[1]), h[2], h[3], h[4], h[5] if len(h) > 5 else None
             await upsert_host_alert(
                 session,
                 site=site,
-                host_name=h[0],
-                state=int(h[1]),
-                last_state_change_epoch=int(h[2]) if h[2] is not None else None,
-                acknowledged=int(h[3]) if h[3] is not None else 0,
-                downtime_depth=int(h[4]) if h[4] is not None else 0,
-                plugin_output=h[5] if len(h) > 5 else None,
+                host_name=host_name,
+                state=state,
+                last_state_change_epoch=int(last_chg) if last_chg is not None else None,
+                acknowledged=int(ack) if ack is not None else 0,
+                downtime_depth=int(dt) if dt is not None else 0,
+                plugin_output=out,
             )
+            seen.add(dedup_key(site.name, host_name, None))
+
+        # Mark previously bad alerts for this site as OK if not seen this cycle
+        stmt = select(Alert).where(Alert.site_id == site.id, Alert.checkmk_state >= 1)
+        res = await session.execute(stmt)
+        stale = res.scalars().all()
+        for a in stale:
+            if a.dedup_key not in seen:
+                a.checkmk_state = 0
+                a.plugin_output = "Recovered (OK)"
+                a.last_seen = now
+                # do not change last_state_change here; it stays when it went bad
+                # (we can add recovered_at column later if desired)
 
     except Exception as e:
-        print(f"[error] Poll failed for site={site_cfg['name']} @ {site_cfg['host']}:{site_cfg['port']} -> {e}")
+        print(f"[error] Poll failed for site={site_cfg['name']} @ {site_cfg['host']}:{site_cfg['port']} -> {type(e).__name__}: {repr(e)}")
 
 async def main() -> None:
     poll_interval = int(os.getenv("CKMK_POLL_INTERVAL_SEC", "20"))
@@ -86,12 +100,10 @@ async def main() -> None:
         try:
             async with SessionLocal() as session:  # type: AsyncSession
                 async with session.begin():
-                    # Poll each site sequentially (can make parallel later)
                     for site in sites:
                         await poll_site(session, site)
-                # commit happens by session.begin() context manager
         except Exception as e:
-            print(f"[error] Poll cycle failed: {e}")
+            print(f"[error] Poll cycle failed: {type(e).__name__}: {repr(e)}")
 
         await asyncio.sleep(poll_interval)
 
