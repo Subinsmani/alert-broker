@@ -5,15 +5,21 @@ services:
     working_dir: /srv
     environment:
       PYTHONPATH: /srv/src
-    command: bash -lc "pip install --upgrade pip && pip install -r src/requirements.txt && uvicorn app.api.main:app --host 0.0.0.0 --port 8080 --reload"
+    command: >
+      bash -lc "pip install --upgrade pip &&
+                pip install -r src/requirements.txt &&
+                uvicorn app.api.main:app --host 0.0.0.0 --port 8080 --reload"
     volumes:
       - ./:/srv
     env_file: .env
     ports:
       - "8080:8080"
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
 
   poller:
     image: python:3.12-slim
@@ -21,27 +27,61 @@ services:
     working_dir: /srv
     environment:
       PYTHONPATH: /srv/src
-    command: bash -lc "pip install --upgrade pip && pip install -r src/requirements.txt && python -u -m app.ingestion.checkmk_poll"
+    command: >
+      bash -lc "pip install --upgrade pip &&
+                pip install -r src/requirements.txt &&
+                python -u -m app.ingestion.checkmk_poll"
     volumes:
       - ./:/srv
     env_file: .env
     depends_on:
-      - db
-      - redis
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
+
+  validator:
+    image: python:3.12-slim
+    container_name: alert-broker-validator
+    working_dir: /srv
+    environment:
+      PYTHONPATH: /srv/src
+      VALIDATOR_INTERVAL_SEC: "10"
+      VALIDATOR_BATCH: "400"
+    command: >
+      bash -lc "pip install --upgrade pip &&
+                pip install -r src/requirements.txt &&
+                python -u -m app.workers.validator_runner"
+    volumes:
+      - ./:/srv
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped
 
   db:
-    image: mariadb:11
+    image: mariadb:10.11   # LTS & stable (alternatively: mariadb:11.4.2-jammy)
     container_name: alert-broker-db
     restart: always
     environment:
-      MYSQL_DATABASE: alertbroker
-      MYSQL_USER: broker
-      MYSQL_PASSWORD: brokerpass
-      MYSQL_ROOT_PASSWORD: rootpass
+      MARIADB_DATABASE: alertbroker
+      MARIADB_USER: broker
+      MARIADB_PASSWORD: brokerpass
+      MARIADB_ROOT_PASSWORD: rootpass
     volumes:
       - dbdata:/var/lib/mysql
     ports:
       - "3306:3306"
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-prootpass"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
 
   redis:
     image: redis:7

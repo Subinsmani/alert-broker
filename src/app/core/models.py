@@ -1,11 +1,17 @@
+# src/app/core/models.py
 from __future__ import annotations
 from datetime import datetime
-from sqlalchemy import Integer, String, Boolean, DateTime, SmallInteger, Text, ForeignKey, UniqueConstraint
+from sqlalchemy import (
+    Integer, String, Boolean, DateTime, SmallInteger, Text,
+    ForeignKey, UniqueConstraint, Index, BigInteger
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .db import Base
 
+
 class Site(Base):
     __tablename__ = "sites"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(32), unique=True, index=True)      # e.g., DWK/GER/CHA
     url: Mapped[str | None] = mapped_column(String(255), nullable=True)         # optional Checkmk URL
@@ -15,12 +21,14 @@ class Site(Base):
 
     alerts: Mapped[list["Alert"]] = relationship(back_populates="site", cascade="all,delete-orphan")
 
+
 class Alert(Base):
     """
     Canonical current state for a host/service.
     One row per dedup_key (site:host:service)
     """
     __tablename__ = "alerts"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     site_id: Mapped[int] = mapped_column(ForeignKey("sites.id", ondelete="CASCADE"), index=True)
 
@@ -40,7 +48,8 @@ class Alert(Base):
 
     occurrence_count: Mapped[int] = mapped_column(Integer, default=1)
 
-    ticket_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)  # Helpdesk ticket
+    # legacy/back-compat; may mirror latest Incident.sdp_request_id
+    ticket_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
 
     site: Mapped["Site"] = relationship(back_populates="alerts")
     incidents: Mapped[list["Incident"]] = relationship(back_populates="alert", cascade="all,delete-orphan")
@@ -49,22 +58,44 @@ class Alert(Base):
         UniqueConstraint("dedup_key", name="uq_alerts_dedup_key"),
     )
 
+
 class Incident(Base):
     __tablename__ = "incidents"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     alert_id: Mapped[int] = mapped_column(ForeignKey("alerts.id", ondelete="CASCADE"), index=True)
-    ticket_id: Mapped[str] = mapped_column(String(64), index=True)          # external helpdesk key
-    status: Mapped[str] = mapped_column(String(32), default="Open")         # Open/Assigned/OnHold/Resolved/Closed
-    priority: Mapped[str] = mapped_column(String(16), default="P3")
-    technician_assigned: Mapped[bool] = mapped_column(Boolean, default=False)
 
+    # SDP / external mapping
+    sdp_request_id: Mapped[str | None] = mapped_column(String(64), index=True)  # numeric string from SDP
+    ticket_id:      Mapped[str | None] = mapped_column(String(64), index=True)  # human ticket key if any
+
+    # Status & metadata (IDs are SDP ids as strings)
+    status_id:    Mapped[str | None] = mapped_column(String(16), index=True)
+    status_name:  Mapped[str | None] = mapped_column(String(64))
+    impact_id:    Mapped[str | None] = mapped_column(String(16))
+    urgency_id:   Mapped[str | None] = mapped_column(String(16))
+    priority_id:  Mapped[str | None] = mapped_column(String(16))
+    technician_id:Mapped[str | None] = mapped_column(String(16))  # keep as text; you said “technician should be blank”
+    site_id:      Mapped[int | None] = mapped_column(Integer)
+    mode_id:      Mapped[str | None] = mapped_column(String(16))
+
+    # Broker keys
+    dedup_key: Mapped[str | None] = mapped_column(String(512), index=True)
+
+    # Timestamps
+    opened_at:  Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    closed_at:  Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    # Readable status field (Open/Assigned/OnHold/Resolved/Closed)
+    status: Mapped[str] = mapped_column(String(32), default="Open")
 
     alert: Mapped["Alert"] = relationship(back_populates="incidents")
 
 class Rule(Base):
     __tablename__ = "rules"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(128))
     pattern: Mapped[str] = mapped_column(String(512))          # host/service regex
@@ -75,8 +106,10 @@ class Rule(Base):
     auto_close_on_recovery: Mapped[bool] = mapped_column(Boolean, default=True)
     reopen_on_regression: Mapped[bool] = mapped_column(Boolean, default=True)
 
+
 class AlertHistory(Base):
     __tablename__ = "alerts_history"
+
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
 
     # identity at the time of the event

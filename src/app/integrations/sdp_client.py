@@ -1,109 +1,144 @@
 from __future__ import annotations
-import os, time
-from typing import Dict, Any, Optional
+
+import os
+import json
+from typing import Any, Dict, Optional
+
 import httpx
 
-def _bool(env: str, default: bool = True) -> bool:
-    v = os.getenv(env)
-    if v is None:
-        return default
-    return v.strip().lower() in ("1","true","yes","y","on")
+
+class SDPError(RuntimeError):
+    pass
+
 
 class SDPClient:
     def __init__(self) -> None:
-        self.mode = os.getenv("SDP_MODE", "onprem").lower().strip()
         base = os.getenv("SDP_BASE_URL", "").rstrip("/")
-        base_path = os.getenv("SDP_BASE_PATH", "").strip().strip("/")
-        if base_path:
-            base = f"{base}/{base_path}"
-        self.base_url = base
-        if not self.base_url:
-            raise RuntimeError("SDP_BASE_URL is required")
+        if not base:
+            raise SDPError("SDP_BASE_URL not set")
+        self.base_url = f"{base}/api/v3"
 
-        self.verify_ssl = _bool("SDP_VERIFY_SSL", True)
+        token = os.getenv("SDP_AUTHTOKEN")
+        if not token:
+            raise SDPError("SDP_AUTHTOKEN not set")
+        self.authtoken = token
 
-        # On-Prem auth
-        self.authtoken = os.getenv("SDP_AUTHTOKEN")
-        self.portal_id = os.getenv("SDP_PORTAL_ID")  # <-- optional, but some installs need it
+        self.portal_id = os.getenv("SDP_PORTAL_ID")  # optional in your setup
 
-        # Cloud OAuth2
-        self.client_id = os.getenv("SDP_OAUTH_CLIENT_ID")
-        self.client_secret = os.getenv("SDP_OAUTH_CLIENT_SECRET")
-        self.refresh_token = os.getenv("SDP_OAUTH_REFRESH_TOKEN")
-        self.token_url = os.getenv("SDP_OAUTH_TOKEN_URL", "https://accounts.zoho.com/oauth/v2/token")
+        # Defaults you provided / already had
+        self.template_id = int(os.getenv("SDP_TEMPLATE_ID", "301"))
+        self.requester_id = os.getenv("SDP_REQUESTER_ID")  # "184"
+        self.status_resolved_id = os.getenv("SDP_STATUS_RESOLVED_ID")  # "301" in your env
 
-        self._access_token: Optional[str] = None
-        self._access_expiry_ts: float = 0.0
-        self.accept_header = "application/vnd.manageengine.sdp.v3+json"
+        # Session
+        self._client = httpx.AsyncClient(timeout=30)
 
-    async def _get_cloud_access_token(self) -> str:
-        if self._access_token and time.time() < (self._access_expiry_ts - 30):
-            return self._access_token
-        if not all([self.client_id, self.client_secret, self.refresh_token]):
-            raise RuntimeError("Cloud OAuth2 requires SDP_OAUTH_CLIENT_ID/SECRET/REFRESH_TOKEN")
-        async with httpx.AsyncClient(timeout=20.0, verify=self.verify_ssl) as http:
-            r = await http.post(
-                self.token_url,
-                data={
-                    "grant_type": "refresh_token",
-                    "refresh_token": self.refresh_token,
-                    "client_id": self.client_id,
-                    "client_secret": self.client_secret,
-                },
-            )
-            r.raise_for_status()
-            data = r.json()
-            access = data.get("access_token")
-            expires_in = int(data.get("expires_in", 3600))
-            if not access:
-                raise RuntimeError(f"OAuth token refresh failed: {data}")
-            self._access_token = access
-            self._access_expiry_ts = time.time() + expires_in
-            return access
+    # ---------- low-level helpers ----------
 
-    async def _auth_headers(self) -> Dict[str, str]:
-        headers = {"Accept": self.accept_header}
-        if self.mode == "onprem":
-            if not self.authtoken:
-                raise RuntimeError("SDP_AUTHTOKEN is required for onprem mode")
-            headers["authtoken"] = self.authtoken
-            if self.portal_id:               # <-- include if provided
-                headers["PORTALID"] = self.portal_id
-            return headers
-        elif self.mode == "cloud":
-            token = await self._get_cloud_access_token()
-            headers["Authorization"] = f"Bearer {token}"
-            return headers
-        else:
-            raise RuntimeError(f"Unsupported SDP_MODE: {self.mode}")
-
-    async def _get(self, path: str) -> httpx.Response:
-        headers = await self._auth_headers()
-        url = f"{self.base_url}{path}"
-        async with httpx.AsyncClient(timeout=20.0, verify=self.verify_ssl) as http:
-            r = await http.get(url, headers=headers)
-            if r.status_code >= 400:
-                # fallback: some on-prem builds accept authtoken only as query param
-                if self.mode == "onprem" and "authtoken" in headers:
-                    qp = {"authtoken": headers["authtoken"]}
-                    if self.portal_id:
-                        qp["PORTALID"] = self.portal_id
-                    r2 = await http.get(url, headers={"Accept": self.accept_header}, params=qp)
-                    if r2.status_code < 400:
-                        return r2
-                raise httpx.HTTPStatusError(
-                    f"HTTP {r.status_code} for {url} // body: {r.text[:4000]}",
-                    request=r.request, response=r
-                )
-            return r
-
-    # ---------- Public helpers ----------
-    async def health(self) -> Dict[str, Any]:
-        # No query params - some builds reject 'limit'
-        r = await self._get("/api/v3/requests")
-        return {
-            "ok": True,
-            "mode": self.mode,
-            "base_url": self.base_url,
-            "status_code": r.status_code,
+    def _headers(self) -> Dict[str, str]:
+        h = {
+            "Accept": "application/vnd.manageengine.sdp.v3+json",
+            # NOTE: for v3, we generally *do not* set Content-Type when sending multipart
         }
+        h["authtoken"] = self.authtoken
+        if self.portal_id:
+            h["PORTALID"] = self.portal_id
+        return h
+
+    async def _post_json_as_input_data(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Send payload under multipart/form-data key 'input_data' per SDP v3.
+        """
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        data = {"input_data": json.dumps(payload)}
+        r = await self._client.post(url, headers=self._headers(), data=data)
+        if r.status_code // 100 != 2:
+            body = r.text
+            raise SDPError(f"HTTP {r.status_code} for {url} // body: {body}")
+        try:
+            return r.json()
+        except Exception:
+            # In some cases SDP returns empty body on success; normalize to {}
+            return {}
+
+    async def _put_json_as_input_data(self, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        data = {"input_data": json.dumps(payload)}
+        r = await self._client.put(url, headers=self._headers(), data=data)
+        if r.status_code // 100 != 2:
+            body = r.text
+            raise SDPError(f"HTTP {r.status_code} for {url} // body: {body}")
+        try:
+            return r.json()
+        except Exception:
+            return {}
+
+    async def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        url = f"{self.base_url}/{path.lstrip('/')}"
+        r = await self._client.get(url, headers=self._headers(), params=params)
+        if r.status_code // 100 != 2:
+            body = r.text
+            raise SDPError(f"HTTP {r.status_code} GET {url} // body: {body}")
+        try:
+            return r.json()
+        except Exception:
+            return {}
+
+    # ---------- public API ----------
+
+    async def health(self) -> Dict[str, Any]:
+        # shallow check
+        return await self._get("requests?limit=1")
+
+    async def list_statuses(self) -> Dict[str, Any]:
+        return await self._get("requests/statuses")
+
+    async def get_request(self, request_id: str) -> Dict[str, Any]:
+        return await self._get(f"requests/{request_id}")
+
+    async def add_note(self, request_id: str, note_text: str) -> Dict[str, Any]:
+        payload = {
+            "note": {
+                "description": note_text,
+                "show_to_requester": True,
+                "notify_technician": False,
+            }
+        }
+        return await self._post_json_as_input_data(f"requests/{request_id}/notes", payload)
+
+    async def set_status(self, request_id: str, status_id: int, reason: str = "") -> Dict[str, Any]:
+        payload = {
+            "request": {
+                "status": {"id": status_id},
+            }
+        }
+        if reason:
+            payload["request"]["closure_info"] = {"closure_comments": reason}
+        return await self._put_json_as_input_data(f"requests/{request_id}", payload)
+
+    async def update_request(self, request_id: str, request_patch: Dict[str, Any]) -> Dict[str, Any]:
+        # request_patch should be {"request": {...}}
+        return await self._put_json_as_input_data(f"requests/{request_id}", request_patch)
+
+    async def create_request(self, request_body: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        request_body should be {"request": {...}}.
+        We will ensure template_id and requester are present (if configured).
+        The server expects multipart/form-data with 'input_data'.
+        """
+        req = request_body.get("request") or {}
+
+        # enforce template
+        req.setdefault("template", {"id": self.template_id})
+
+        # enforce requester (ID wins; fall back to email if needed)
+        if self.requester_id:
+            req.setdefault("requester", {"id": int(self.requester_id)})
+
+        # ensure wrapped
+        payload = {"request": req}
+
+        return await self._post_json_as_input_data("requests", payload)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
