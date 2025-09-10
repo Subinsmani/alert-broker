@@ -41,7 +41,6 @@ docker-compose.override.yml
 
 # Local config / secrets
 .env
-.env.*
 secrets.json
 
 # Databases
