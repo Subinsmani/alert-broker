@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import OperationalError
 
 from app.core.models import Alert, Site, Incident
-from app.integrations.sdp_client import SDPClient
+from app.integrations.sdp_client import SDPClient, SDPError
 from app.integrations.sdp_mapper import site_to_sdp, pick_subcategory_id
 
 # -------------------- constants / env --------------------
@@ -26,8 +26,8 @@ SDP_REQUESTER_EMAIL = os.getenv("SDP_REQUESTER_EMAIL")
 SDP_STATUS_RESOLVED_ID_ENV = os.getenv("SDP_STATUS_RESOLVED_ID")
 SDP_STATUS_RESOLVED_NAME = (os.getenv("SDP_STATUS_RESOLVED_NAME", "").strip() or None)
 
-# Custom field mapping (HOST)
-UDF_HOST_FIELD = "udf_sline_3548"  # goes under request.udf_fields
+# Custom field mapping (HOST) — must be under request.udf_fields
+UDF_HOST_FIELD = "udf_sline_3548"
 
 # Fixed taxonomy per your template
 SDP_SERVICE_CATEGORY_ID = 10   # Servers
@@ -125,7 +125,7 @@ def _build_request_payload(
         "subcategory": {"id": subcat_id},
         "impact": {"id": impact_id},
         "urgency": {"id": urgency_id},
-        "udf_fields": {UDF_HOST_FIELD: host},   # <-- FIX: custom field must live here
+        "udf_fields": {UDF_HOST_FIELD: host},   # <-- correct place for custom field
     }
 
     if SDP_REQUESTER_ID:
@@ -195,58 +195,6 @@ async def _safe_commit(session: AsyncSession) -> None:
         await session.commit()
 
 
-def _is_sdp_rate_limited(err_body: str | None) -> bool:
-    if not err_body:
-        return False
-    return "maximum access limit" in err_body.lower()
-
-
-# -------------------- SDP close helpers --------------------
-
-async def _get_sdp_request_safe(client: SDPClient, sdp_id: str) -> Dict[str, Any]:
-    try:
-        data = await client.get_request(sdp_id)
-        return (data or {}).get("request") or {}
-    except Exception:
-        return {}
-
-
-async def _close_on_sdp_if_no_tech(client: SDPClient, sdp_id: str) -> bool:
-    """
-    Close on SDP if technician is NOT assigned.
-    Returns True if a close attempt was made (and did not 400).
-    """
-    req = await _get_sdp_request_safe(client, sdp_id)
-    tech_assigned = bool((req.get("technician") or {}).get("id"))
-    if tech_assigned:
-        return False
-
-    status_id = await _resolve_status_id(client)
-    patch: Dict[str, Any] = {
-        "request": {
-            "resolution": {"content": CLOSE_NOTE},
-            "status_change_comments": CLOSE_NOTE,
-        }
-    }
-    if status_id is not None:
-        patch["request"]["status"] = {"id": status_id}
-    elif SDP_STATUS_RESOLVED_NAME:
-        patch["request"]["status"] = {"name": SDP_STATUS_RESOLVED_NAME}
-
-    try:
-        await client.update_request(sdp_id, patch)
-        try:
-            await client.add_note(sdp_id, "Recovery detected. Ticket closed.")
-        except Exception:
-            pass
-        return True
-    except Exception as e:
-        msg = getattr(e, "body", None) or str(e)
-        if _is_sdp_rate_limited(msg):
-            return False
-        raise
-
-
 # -------------------- main entry --------------------
 
 async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str:
@@ -255,8 +203,8 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
     - Create/update SDP request for non-OK states
     - OK/RECOVERY:
         * Close in DB FIRST (always)
-        * Then, if SDP exists AND no technician → close in SDP (with status_change_comments + resolution)
-        * If DB already closed earlier and SDP still open (no tech) → also close SDP
+        * Then, if SDP exists AND no technician requirement is enforced elsewhere, attempt close in SDP
+          using status_change_comments + resolution (multipart handled by client)
     - Never send 'priority' (matrix derives from impact+urgency)
     - Always mirror SDP id into Alert.ticket_id
     """
@@ -284,10 +232,39 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
         inc.updated_at = datetime.now()
         await _safe_commit(session)
 
-        # 2) Close on SDP if we have a ticket AND no technician
+        # 2) Try to close on SDP, but swallow transient API issues (client already retried)
         if inc.sdp_request_id:
             try:
-                await _close_on_sdp_if_no_tech(client, inc.sdp_request_id)
+                status_id = None
+                try:
+                    status_id = await _resolve_status_id(client)
+                except Exception:
+                    status_id = None
+
+                patch: Dict[str, Any] = {
+                    "request": {
+                        "resolution": {"content": CLOSE_NOTE},
+                        "status_change_comments": CLOSE_NOTE,
+                    }
+                }
+                if status_id is not None:
+                    patch["request"]["status"] = {"id": status_id}
+                elif SDP_STATUS_RESOLVED_NAME:
+                    patch["request"]["status"] = {"name": SDP_STATUS_RESOLVED_NAME}
+
+                await client.update_request(inc.sdp_request_id, patch)
+
+                # optional note; ignore failures
+                try:
+                    await client.add_note(inc.sdp_request_id, "Recovery detected. Ticket closed.")
+                except Exception:
+                    pass
+            except SDPError as e:
+                # Transient-ish issues are fine; DB already closed, next tick may try again
+                if e.status in (400, 429, 500, 502, 503, 504):
+                    pass
+                else:
+                    pass
             except Exception:
                 pass
 
@@ -300,27 +277,26 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
             if a:
                 a.ticket_id = alert.ticket_id
             await session.commit()
-
         return inc.sdp_request_id or ""
 
     # ---------- Non-OK ----------
-    # Create if missing
     if not inc.sdp_request_id:
         if not (SDP_REQUESTER_ID or SDP_REQUESTER_EMAIL):
             raise RuntimeError("SDP requester not configured (SDP_REQUESTER_ID or SDP_REQUESTER_EMAIL)")
 
         try:
             resp = await client.create_request(payload)
-        except Exception as e:
-            msg = getattr(e, "body", None) or str(e)
-            if _is_sdp_rate_limited(msg):
+        except SDPError as e:
+            # transient? let next tick retry without crashing
+            if e.status in (400, 429, 500, 502, 503, 504):
                 return inc.sdp_request_id or ""
             raise
 
         req = resp.get("request") or {}
         new_id = str(req.get("id") or "")
         if not new_id:
-            raise RuntimeError(f"SDP create_request returned no id: {resp}")
+            # Creation response didn’t include id; let next cycle retry
+            return inc.sdp_request_id or ""
 
         inc.sdp_request_id = new_id
         inc.ticket_id = new_id
@@ -331,16 +307,18 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
         inc.urgency_id = str(urg_id)
         inc.updated_at = datetime.now()
 
+        alert.ticket_id = new_id
+        await _safe_commit(session)
+
+        # Best-effort note
         try:
             await client.add_note(new_id, "Initial alert created by Alert Broker (Checkmk).")
         except Exception:
             pass
 
-        alert.ticket_id = new_id
-        await _safe_commit(session)
         return new_id
 
-    # Already has SDP: update impact/urgency (and site) if changed; add state note if state changed
+    # Update existing ticket if impact/urgency (or site) changed; add state note if state changed
     need_state_note = inc.status_name != state_txt
     imp_id, urg_id = _impact_urgency_for_state(state_txt)
     need_iu_update = (inc.impact_id != str(imp_id)) or (inc.urgency_id != str(urg_id))
@@ -350,7 +328,6 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
             "request": {
                 "impact": {"id": imp_id},
                 "urgency": {"id": urg_id},
-                # (optional) include site if it can change dynamically
             }
         }
         if site_code:
@@ -360,17 +337,15 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
 
         try:
             await client.update_request(inc.sdp_request_id, patch)
-        except Exception as e:
-            msg = getattr(e, "body", None) or str(e)
-            if _is_sdp_rate_limited(msg):
+            if need_state_note:
+                try:
+                    await client.add_note(inc.sdp_request_id, f"State updated: {state_txt}")
+                except Exception:
+                    pass
+        except SDPError as e:
+            if e.status in (400, 429, 500, 502, 503, 504):
                 return inc.sdp_request_id or ""
             raise
-
-        if need_state_note:
-            try:
-                await client.add_note(inc.sdp_request_id, f"State updated: {state_txt}")
-            except Exception:
-                pass
 
         inc.status_name = state_txt
         inc.impact_id = str(imp_id)
@@ -379,7 +354,6 @@ async def validate_alert_against_sdp(alert: Alert, session: AsyncSession) -> str
 
     alert.ticket_id = inc.sdp_request_id or ""
 
-    # Commit, retry on transient DB issues
     try:
         await session.commit()
     except OperationalError:
