@@ -1,0 +1,17 @@
+[mysqld]
+# avoid reverse DNS
+skip-name-resolve=1
+
+# sane packet + timeouts (cut idle time, reduce “aborted connection” spam)
+max_allowed_packet=64M
+connect_timeout=10
+wait_timeout=600
+interactive_timeout=600
+net_read_timeout=30
+net_write_timeout=60
+
+# durable defaults
+innodb_flush_log_at_trx_commit=1
+
+# log_bin=ON
+binlog_expire_logs_seconds=604800   # 7 days
