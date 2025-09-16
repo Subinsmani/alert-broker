@@ -62,7 +62,7 @@ services:
     restart: unless-stopped
 
   db:
-    image: mariadb:10.11
+    image: mariadb:11.4
     container_name: alert-broker-db
     restart: always
     env_file: .env
